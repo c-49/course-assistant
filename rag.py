@@ -35,16 +35,29 @@ class RAGPipeline:
         self.llm = OllamaLLM(model=LLM_MODEL)
         self.vectorstore: Chroma | None = None
         self.retriever = None
+        self.sources: list[str] = []
 
     # ------------------------------------------------------------------
     # Ingestion
     # ------------------------------------------------------------------
 
-    def ingest(self, file_path: str, file_type: str) -> int:
-        """Load the document, chunk it, embed it, and store in ChromaDB.
+    def reset(self) -> None:
+        """Fully clear the vector store so the next ingest() starts fresh."""
+        if self.vectorstore is not None:
+            self.vectorstore.delete_collection()
+        self.vectorstore = None
+        self.retriever = None
+        self.sources = []
 
-        Returns the number of chunks stored.
+    def ingest(self, file_path: str, file_type: str, source_name: str | None = None) -> int:
+        """Load a document, chunk it, embed it, and add it to the vector store.
+
+        Documents accumulate across calls so multiple files can be queried
+        together — call reset() first if you want to start from scratch.
+        Returns the number of chunks stored for this document.
         """
+        source_name = source_name or os.path.basename(file_path)
+
         # Load
         if file_type == "pdf":
             loader = PyPDFLoader(file_path)
@@ -52,6 +65,8 @@ class RAGPipeline:
             loader = TextLoader(file_path, encoding="utf-8")
 
         documents = loader.load()
+        for doc in documents:
+            doc.metadata["source"] = source_name
 
         # Chunk
         splitter = RecursiveCharacterTextSplitter(
@@ -61,21 +76,24 @@ class RAGPipeline:
         )
         chunks = splitter.split_documents(documents)
 
-        # Reset existing collection so a newly uploaded doc replaces the old one
-        if self.vectorstore is not None:
-            self.vectorstore.delete_collection()
+        # Embed + store — add to the existing collection if there is one
+        if self.vectorstore is None:
+            self.vectorstore = Chroma.from_documents(
+                documents=chunks,
+                embedding=self.embeddings,
+                collection_name=COLLECTION_NAME,
+                persist_directory=CHROMA_DIR,
+            )
+        else:
+            self.vectorstore.add_documents(chunks)
 
-        # Embed + store
-        self.vectorstore = Chroma.from_documents(
-            documents=chunks,
-            embedding=self.embeddings,
-            collection_name=COLLECTION_NAME,
-            persist_directory=CHROMA_DIR,
-        )
         self.retriever = self.vectorstore.as_retriever(
             search_type="similarity",
             search_kwargs={"k": 4},
         )
+
+        if source_name not in self.sources:
+            self.sources.append(source_name)
 
         return len(chunks)
 
@@ -86,7 +104,10 @@ class RAGPipeline:
     def _build_prompt(self, question: str, chat_history: list[dict]) -> str:
         """Retrieve relevant chunks and assemble the full prompt string."""
         docs = self.retriever.invoke(question)
-        context = "\n\n".join(doc.page_content for doc in docs)
+        context = "\n\n".join(
+            f"[Source: {doc.metadata.get('source', 'unknown')}]\n{doc.page_content}"
+            for doc in docs
+        )
 
         history_lines = ""
         for msg in chat_history[-6:]:

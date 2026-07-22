@@ -17,26 +17,27 @@ DEFAULT_TIMEOUT = 10
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_at(doc_loaded: bool = False, messages: list = None) -> AppTest:
+def _make_at(doc_loaded: bool = False, messages: list = None, documents: list = None) -> AppTest:
     """Return an AppTest with session state pre-populated."""
     at = AppTest.from_file(APP_PATH, default_timeout=DEFAULT_TIMEOUT)
     at.session_state["rag"] = MagicMock(name="mock_rag")
-    at.session_state["doc_loaded"] = doc_loaded
     at.session_state["messages"] = messages or []
-    at.session_state["doc_name"] = "test_syllabus.txt" if doc_loaded else ""
+    if documents is not None:
+        at.session_state["documents"] = documents
+    else:
+        at.session_state["documents"] = ["test_syllabus.txt"] if doc_loaded else []
     return at
 
 
-def _make_at_with_rag(query_response: str = "Mock answer.") -> tuple[AppTest, MagicMock]:
+def _make_at_with_rag(query_response: str = "Mock answer.", documents: list = None) -> tuple[AppTest, MagicMock]:
     """Return an AppTest and a mock RAG whose query() returns query_response."""
     mock_rag = MagicMock(name="mock_rag")
     mock_rag.query.return_value = query_response
 
     at = AppTest.from_file(APP_PATH, default_timeout=DEFAULT_TIMEOUT)
     at.session_state["rag"] = mock_rag
-    at.session_state["doc_loaded"] = True
     at.session_state["messages"] = []
-    at.session_state["doc_name"] = "syllabus.txt"
+    at.session_state["documents"] = documents or ["syllabus.txt"]
     return at, mock_rag
 
 
@@ -91,6 +92,23 @@ class TestSidebar:
         process_btn = next(b for b in at.button if "Process" in b.label)
         assert process_btn.disabled
 
+    def test_file_uploader_accepts_multiple_files(self):
+        at = _make_at()
+        at.run()
+        assert at.file_uploader[0].accept_multiple_files
+
+    def test_has_replace_existing_checkbox(self):
+        at = _make_at()
+        at.run()
+        assert len(at.checkbox) >= 1
+        assert any("Replace" in c.label for c in at.checkbox)
+
+    def test_replace_existing_checkbox_defaults_unchecked(self):
+        at = _make_at()
+        at.run()
+        replace_cb = next(c for c in at.checkbox if "Replace" in c.label)
+        assert replace_cb.value is False
+
 
 # ---------------------------------------------------------------------------
 # Doc-loaded state
@@ -133,6 +151,79 @@ class TestDocLoadedState:
         roles = [c.name for c in at.chat_message]
         assert "user" in roles
         assert "assistant" in roles
+
+
+# ---------------------------------------------------------------------------
+# Multiple active documents
+# ---------------------------------------------------------------------------
+
+class TestMultipleDocuments:
+    def test_no_active_documents_list_when_none_loaded(self):
+        at = _make_at(documents=[])
+        at.run()
+        markdown_values = " ".join(m.value for m in at.markdown)
+        assert "Active documents" not in markdown_values
+
+    def test_single_document_listed_in_sidebar(self):
+        at = _make_at(documents=["syllabus.txt"])
+        at.run()
+        markdown_values = " ".join(m.value for m in at.markdown)
+        assert "Active documents" in markdown_values
+        assert "syllabus.txt" in markdown_values
+
+    def test_multiple_documents_all_listed_in_sidebar(self):
+        at = _make_at(documents=["syllabus.txt", "lecture1.txt", "lecture2.pdf"])
+        at.run()
+        markdown_values = " ".join(m.value for m in at.markdown)
+        assert "syllabus.txt" in markdown_values
+        assert "lecture1.txt" in markdown_values
+        assert "lecture2.pdf" in markdown_values
+
+    def test_processing_multiple_files_in_one_batch_adds_all_to_documents(self):
+        mock_rag = MagicMock()
+        mock_rag.ingest.return_value = 5
+
+        at = AppTest.from_file(APP_PATH, default_timeout=DEFAULT_TIMEOUT)
+        at.session_state["rag"] = mock_rag
+        at.session_state["messages"] = []
+        at.session_state["documents"] = []
+        at.run()
+
+        at.file_uploader[0].set_value(
+            [
+                ("syllabus.txt", b"Course syllabus content", "text/plain"),
+                ("lecture1.txt", b"Lecture 1 content", "text/plain"),
+            ]
+        )
+        process_btn = next(b for b in at.button if "Process" in b.label)
+        process_btn.click().run()
+
+        assert not at.exception
+        assert at.session_state["documents"] == ["syllabus.txt", "lecture1.txt"]
+        assert mock_rag.ingest.call_count == 2
+
+    def test_partial_ingest_failure_still_keeps_successful_documents(self):
+        mock_rag = MagicMock()
+        mock_rag.ingest.side_effect = [5, Exception("bad pdf")]
+
+        at = AppTest.from_file(APP_PATH, default_timeout=DEFAULT_TIMEOUT)
+        at.session_state["rag"] = mock_rag
+        at.session_state["messages"] = []
+        at.session_state["documents"] = []
+        at.run()
+
+        at.file_uploader[0].set_value(
+            [
+                ("good.txt", b"Good content", "text/plain"),
+                ("bad.pdf", b"%PDF-broken", "application/pdf"),
+            ]
+        )
+        process_btn = next(b for b in at.button if "Process" in b.label)
+        process_btn.click().run()
+
+        assert not at.exception
+        assert at.session_state["documents"] == ["good.txt"]
+        assert len(at.error) >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -288,9 +379,8 @@ class TestEdgeCases:
         assert "user" in roles
         assert "assistant" in roles
 
-    def test_second_doc_clears_chat_history(self):
-        """Simulate what app.py does on successful second ingest."""
-        # Start with a loaded doc and existing messages
+    def test_appending_second_doc_keeps_chat_history_by_default(self):
+        """By default, processing an additional doc adds to the corpus and keeps chat history."""
         existing_messages = [
             {"role": "user", "content": "Old question about first doc"},
             {"role": "assistant", "content": "Old answer"},
@@ -300,19 +390,43 @@ class TestEdgeCases:
 
         at = AppTest.from_file(APP_PATH, default_timeout=DEFAULT_TIMEOUT)
         at.session_state["rag"] = mock_rag
-        at.session_state["doc_loaded"] = True
         at.session_state["messages"] = existing_messages.copy()
-        at.session_state["doc_name"] = "first.txt"
+        at.session_state["documents"] = ["first.txt"]
         at.run()
 
-        # Simulate uploading second doc by providing file bytes and clicking Process
-        at.file_uploader[0].set_value(b"Week 1: Introduction\nWeek 2: Variables\n")
+        at.file_uploader[0].upload("second.txt", b"Week 1: Introduction\nWeek 2: Variables\n")
         process_btn = next(b for b in at.button if "Process" in b.label)
         process_btn.click().run()
 
         assert not at.exception
+        assert at.session_state["messages"] == existing_messages
+        assert at.session_state["documents"] == ["first.txt", "second.txt"]
+        mock_rag.reset.assert_not_called()
+
+    def test_replace_checkbox_resets_documents_and_clears_chat_history(self):
+        """Checking 'Replace existing documents' should reset() the pipeline and clear history."""
+        existing_messages = [
+            {"role": "user", "content": "Old question about first doc"},
+            {"role": "assistant", "content": "Old answer"},
+        ]
+        mock_rag = MagicMock()
+        mock_rag.ingest.return_value = 7
+
+        at = AppTest.from_file(APP_PATH, default_timeout=DEFAULT_TIMEOUT)
+        at.session_state["rag"] = mock_rag
+        at.session_state["messages"] = existing_messages.copy()
+        at.session_state["documents"] = ["first.txt"]
+        at.run()
+
+        at.file_uploader[0].upload("second.txt", b"Week 1: Introduction\nWeek 2: Variables\n")
+        at.checkbox[0].check().run()
+        process_btn = next(b for b in at.button if "Process" in b.label)
+        process_btn.click().run()
+
+        assert not at.exception
+        mock_rag.reset.assert_called_once()
         assert at.session_state["messages"] == []
-        assert at.session_state["doc_loaded"] is True
+        assert at.session_state["documents"] == ["second.txt"]
 
 
 # ---------------------------------------------------------------------------

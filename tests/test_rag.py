@@ -14,9 +14,10 @@ from rag import PROMPT_TEMPLATE
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_doc(content="Sample course content."):
+def _make_doc(content="Sample course content.", source="sample.txt"):
     doc = MagicMock()
     doc.page_content = content
+    doc.metadata = {"source": source}
     return doc
 
 
@@ -28,7 +29,7 @@ def _setup_retriever(pipeline, docs):
     return mock_retriever
 
 
-def _ingest_with_mocks(pipeline, file_type="txt", num_chunks=3):
+def _ingest_with_mocks(pipeline, file_type="txt", num_chunks=3, source_name=None):
     """Call pipeline.ingest() with loaders and splitter fully mocked."""
     loader_target = "rag.TextLoader" if file_type == "txt" else "rag.PyPDFLoader"
     chunks = [_make_doc(f"chunk {i}") for i in range(num_chunks)]
@@ -39,7 +40,7 @@ def _ingest_with_mocks(pipeline, file_type="txt", num_chunks=3):
     ):
         MockLoader.return_value.load.return_value = [_make_doc()]
         MockSplitter.return_value.split_documents.return_value = chunks
-        pipeline.ingest(f"syllabus.{file_type}", file_type)
+        pipeline.ingest(f"syllabus.{file_type}", file_type, source_name=source_name)
         return MockLoader, chunks
 
 
@@ -105,18 +106,110 @@ class TestIngest:
             persist_directory="./chroma_db",
         )
 
-    def test_re_ingest_deletes_old_collection(self, pipeline, mock_rag_deps):
-        _ingest_with_mocks(pipeline)
+    def test_re_ingest_adds_to_existing_collection_instead_of_replacing(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline, source_name="syllabus.txt")
         first_vs = pipeline.vectorstore
 
-        _ingest_with_mocks(pipeline)  # second upload
+        _, second_chunks = _ingest_with_mocks(pipeline, source_name="lecture1.txt")  # second upload
 
-        first_vs.delete_collection.assert_called_once()
+        first_vs.add_documents.assert_called_once_with(second_chunks)
+        first_vs.delete_collection.assert_not_called()
+
+    def test_re_ingest_only_creates_vectorstore_once(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline, source_name="syllabus.txt")
+        _ingest_with_mocks(pipeline, source_name="lecture1.txt")
+        mock_rag_deps["chroma_cls"].from_documents.assert_called_once()
 
     def test_first_ingest_does_not_call_delete(self, pipeline, mock_rag_deps):
         # No old collection exists yet — delete_collection must NOT be called
         _ingest_with_mocks(pipeline)
         mock_rag_deps["vectorstore"].delete_collection.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Source metadata tracking
+# ---------------------------------------------------------------------------
+
+class TestSourceMetadata:
+    def test_documents_tagged_with_explicit_source_name(self, pipeline, mock_rag_deps):
+        with (
+            patch("rag.TextLoader") as MockLoader,
+            patch("rag.RecursiveCharacterTextSplitter") as MockSplitter,
+        ):
+            doc = _make_doc()
+            MockLoader.return_value.load.return_value = [doc]
+            MockSplitter.return_value.split_documents.return_value = [_make_doc()]
+            pipeline.ingest("temp123.txt", "txt", source_name="Week 1 Notes.pdf")
+        assert doc.metadata["source"] == "Week 1 Notes.pdf"
+
+    def test_documents_tagged_with_file_basename_by_default(self, pipeline, mock_rag_deps):
+        with (
+            patch("rag.TextLoader") as MockLoader,
+            patch("rag.RecursiveCharacterTextSplitter") as MockSplitter,
+        ):
+            doc = _make_doc()
+            MockLoader.return_value.load.return_value = [doc]
+            MockSplitter.return_value.split_documents.return_value = [_make_doc()]
+            pipeline.ingest("some/dir/syllabus.txt", "txt")
+        assert doc.metadata["source"] == "syllabus.txt"
+
+
+class TestSources:
+    def test_sources_starts_empty(self, pipeline):
+        assert pipeline.sources == []
+
+    def test_sources_tracks_each_ingested_file(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline, source_name="syllabus.txt")
+        _ingest_with_mocks(pipeline, source_name="lecture1.txt")
+        assert pipeline.sources == ["syllabus.txt", "lecture1.txt"]
+
+    def test_sources_has_no_duplicate_for_repeated_file(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline, source_name="syllabus.txt")
+        _ingest_with_mocks(pipeline, source_name="syllabus.txt")
+        assert pipeline.sources == ["syllabus.txt"]
+
+
+# ---------------------------------------------------------------------------
+# Reset / clear
+# ---------------------------------------------------------------------------
+
+class TestReset:
+    def test_reset_before_any_ingest_does_not_raise(self, pipeline, mock_rag_deps):
+        pipeline.reset()
+        mock_rag_deps["vectorstore"].delete_collection.assert_not_called()
+
+    def test_reset_deletes_existing_collection(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline)
+        vs = pipeline.vectorstore
+        pipeline.reset()
+        vs.delete_collection.assert_called_once()
+
+    def test_reset_clears_vectorstore(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline)
+        pipeline.reset()
+        assert pipeline.vectorstore is None
+
+    def test_reset_clears_retriever(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline)
+        pipeline.reset()
+        assert pipeline.retriever is None
+
+    def test_reset_clears_sources(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline, source_name="syllabus.txt")
+        pipeline.reset()
+        assert pipeline.sources == []
+
+    def test_ingest_after_reset_creates_a_fresh_collection(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline)
+        pipeline.reset()
+        _ingest_with_mocks(pipeline)
+        assert mock_rag_deps["chroma_cls"].from_documents.call_count == 2
+
+    def test_query_after_reset_prompts_for_upload(self, pipeline, mock_rag_deps):
+        _ingest_with_mocks(pipeline)
+        pipeline.reset()
+        result = pipeline.query("Anything?", [])
+        assert result == "Please upload and process a document first."
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +266,22 @@ class TestQuery:
         prompt = pipeline.llm.invoke.call_args[0][0]
         assert "Week 1: Intro." in prompt
         assert "Week 2: Variables." in prompt
+
+    def test_context_includes_source_label(self, pipeline, mock_rag_deps):
+        doc = _make_doc("Week 1: Intro.", source="lecture1.txt")
+        _setup_retriever(pipeline, [doc])
+        pipeline.query("What is covered?", [])
+        prompt = pipeline.llm.invoke.call_args[0][0]
+        assert "[Source: lecture1.txt]" in prompt
+
+    def test_context_labels_each_source_separately(self, pipeline, mock_rag_deps):
+        doc_a = _make_doc("Week 1: Intro.", source="syllabus.txt")
+        doc_b = _make_doc("Week 2: Variables.", source="lecture1.txt")
+        _setup_retriever(pipeline, [doc_a, doc_b])
+        pipeline.query("What topics are covered?", [])
+        prompt = pipeline.llm.invoke.call_args[0][0]
+        assert "[Source: syllabus.txt]" in prompt
+        assert "[Source: lecture1.txt]" in prompt
 
 
 # ---------------------------------------------------------------------------

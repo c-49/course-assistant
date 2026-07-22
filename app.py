@@ -25,62 +25,87 @@ if "rag" not in st.session_state:
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-if "doc_loaded" not in st.session_state:
-    st.session_state.doc_loaded = False
-
-if "doc_name" not in st.session_state:
-    st.session_state.doc_name = ""
+if "documents" not in st.session_state:
+    st.session_state.documents = []
 
 # ---------------------------------------------------------------------------
 # Sidebar — document upload
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
-    st.title("📂 Upload Document")
-    st.caption("Supports PDF and plain-text (.txt) files.")
+    st.title("📂 Upload Documents")
+    st.caption("Supports PDF and plain-text (.txt) files. Select multiple files to load them together.")
 
-    uploaded_file = st.file_uploader(
-        "Choose a syllabus or course document",
+    uploaded_files = st.file_uploader(
+        "Choose one or more syllabus or course documents",
         type=["pdf", "txt"],
+        accept_multiple_files=True,
         label_visibility="collapsed",
     )
 
+    replace_existing = st.checkbox(
+        "Replace existing documents (start fresh)",
+        value=False,
+        help="If checked, previously loaded documents are removed before these are indexed.",
+    )
+
     process_btn = st.button(
-        "Process Document",
+        "Process Document(s)",
         type="primary",
-        disabled=uploaded_file is None,
+        disabled=not uploaded_files,
         use_container_width=True,
     )
 
-    if process_btn and uploaded_file is not None:
-        file_type = "pdf" if uploaded_file.name.lower().endswith(".pdf") else "txt"
-        suffix = f".{file_type}"
+    if process_btn and uploaded_files:
+        if replace_existing:
+            st.session_state.rag.reset()
+            st.session_state.documents = []
+            st.session_state.messages = []
 
-        with st.spinner("Indexing document — this may take a moment…"):
-            # Write to a temporary file so loaders can read from disk
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(uploaded_file.read())
-                tmp_path = tmp.name
+        with st.spinner("Indexing documents — this may take a moment…"):
+            indexed_names = []
+            total_chunks = 0
+            failed_names = []
 
-            try:
-                num_chunks = st.session_state.rag.ingest(tmp_path, file_type)
-                st.session_state.doc_loaded = True
-                st.session_state.doc_name = uploaded_file.name
-                # Clear chat history whenever a new document is loaded
-                st.session_state.messages = []
-                st.success(f"Ready! Indexed **{num_chunks}** chunks from *{uploaded_file.name}*.")
-            except Exception:
-                st.error(
-                    f"Could not process **{uploaded_file.name}**. "
-                    "Make sure it is a valid PDF or plain-text file and try again."
-                )
-            finally:
-                os.unlink(tmp_path)
+            for uploaded_file in uploaded_files:
+                file_type = "pdf" if uploaded_file.name.lower().endswith(".pdf") else "txt"
+                suffix = f".{file_type}"
 
-    # Show active document
-    if st.session_state.doc_loaded:
+                # Write to a temporary file so loaders can read from disk
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    tmp.write(uploaded_file.read())
+                    tmp_path = tmp.name
+
+                try:
+                    num_chunks = st.session_state.rag.ingest(
+                        tmp_path, file_type, source_name=uploaded_file.name
+                    )
+                    total_chunks += num_chunks
+                    indexed_names.append(uploaded_file.name)
+                    if uploaded_file.name not in st.session_state.documents:
+                        st.session_state.documents.append(uploaded_file.name)
+                except Exception:
+                    failed_names.append(uploaded_file.name)
+                finally:
+                    os.unlink(tmp_path)
+
+        if indexed_names:
+            st.success(
+                f"Ready! Indexed **{total_chunks}** chunks from "
+                f"{len(indexed_names)} document(s): {', '.join(indexed_names)}."
+            )
+        if failed_names:
+            st.error(
+                f"Could not process: {', '.join(failed_names)}. "
+                "Make sure they are valid PDF or plain-text files and try again."
+            )
+
+    # Show active documents
+    if st.session_state.documents:
         st.divider()
-        st.markdown(f"**Active document:** {st.session_state.doc_name}")
+        st.markdown("**Active documents:**")
+        for name in st.session_state.documents:
+            st.markdown(f"- {name}")
 
     # Clear chat button
     st.divider()
@@ -94,7 +119,7 @@ with st.sidebar:
 
 st.title("📚 Course / Syllabus Assistant")
 st.caption(
-    "Ask questions about your uploaded course document. "
+    "Ask questions about your uploaded course documents. "
     "Answers are based *only* on the document content."
 )
 
@@ -102,9 +127,10 @@ st.caption(
 # Main area — chat
 # ---------------------------------------------------------------------------
 
-if not st.session_state.doc_loaded:
+if not st.session_state.documents:
     st.info(
-        "👈 Upload a PDF or TXT syllabus in the sidebar and click **Process Document** to get started."
+        "👈 Upload one or more PDF or TXT course documents in the sidebar and click "
+        "**Process Document(s)** to get started."
     )
     st.stop()
 

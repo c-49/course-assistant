@@ -38,4 +38,5 @@ def fake_docs():
     """Fake LangChain Document objects returned by a mock retriever."""
     doc = MagicMock()
     doc.page_content = "The midterm is on October 15. The final is on December 10."
+    doc.metadata = {"source": "syllabus.txt"}
     return [doc]
